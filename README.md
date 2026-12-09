@@ -26,11 +26,10 @@ A fast, free-to-play HTML5 space arcade game. Fly your rocket, dodge the falling
 | Move (1 Player) | Mouse, touch drag, arrow keys or W A S D |
 | Player 1 (same screen) | W A S D, or touch the left side |
 | Player 2 (same screen) | Arrow keys, or touch the right side |
-| Pause (offline only) | P |
+| Pause or menu | P, Esc, or the Menu button |
 | Sound on/off | M |
 | Choose difficulty (menu) | 1, 2, 3 |
-| Switch 1 or 2 players (menu) | N |
-| Start / play again | Space or Enter, or tap |
+| Quick start (home screen) / play again | Space or Enter |
 
 ## Run it on your computer
 

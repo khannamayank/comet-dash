@@ -65,7 +65,8 @@ function beep(freq, dur, type='sine', vol=0.12, slide=0){
 
 // ---------- state ----------
 const PCOL = ['#ff5d73', '#5b9bff'], PNAME = ['Player 1', 'Player 2'];
-let state = 'menu'; // menu | lobby | play | pause | over
+let state = 'menu'; // menu | help | lobby | play | pause | over
+let ask = false, helpPage = 0, helpFrom = 'menu';
 let players, rocks, stars, parts, time, spawnT, starT, shake, stage, bannerT;
 const bgStars = Array.from({length:90}, () => ({x:Math.random(), y:Math.random(), s:Math.random()*1.8+0.4}));
 
@@ -75,7 +76,7 @@ function mkPlayer(i){
 }
 function reset(){
   players = Array.from({length:mode}, (_,i) => mkPlayer(i));
-  rocks = []; stars = []; parts = []; time = 0; spawnT = 0; starT = 1; shake = 0; stage = 1; bannerT = 0;
+  rocks = []; stars = []; parts = []; time = 0; spawnT = 0; starT = 1; shake = 0; stage = 1; bannerT = 0; ask = false;
 }
 reset();
 
@@ -247,13 +248,6 @@ function drawLobby(){
     text('Waiting for the host to start the game...', W/2, H*0.4+40, 20, '#d6e4ff', 'center', 'normal');
   }
   if (online.err) text(online.err, W/2, H*0.9, 18, '#ff7a59');
-  for (const b of lobbyRects()){
-    const go = b.k === 'start';
-    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 12);
-    ctx.fillStyle = go ? '#7dffa0' : 'rgba(255,255,255,.07)'; ctx.fill();
-    ctx.lineWidth = 2; ctx.strokeStyle = go ? '#7dffa0' : '#7fe3ff'; ctx.stroke();
-    text(b.label, b.x+b.w/2, b.y+b.h/2+6, 18, go ? '#0e1a2b' : '#7fe3ff');
-  }
 }
 
 function burst(x, y, color, n=14, sp=220){
@@ -285,23 +279,19 @@ function keyPlayer(e, val){
 addEventListener('keydown', e => {
   if (keyPlayer(e, 1)) e.preventDefault();
   const k = e.key.toLowerCase();
-  const canStart = !online.role || (online.role === 'host' && online.peer);
+  if (k === 'm') muted = !muted;
   if (k === ' ' || k === 'enter'){
     e.preventDefault();
-    if ((state === 'menu' || state === 'over') && canStart) start();
+    if (state === 'menu') startGame(1);
+    else if (state === 'over' && (!online.role || (online.role === 'host' && online.peer))) start();
     else if (state === 'lobby' && online.stage === 'waiting' && online.peer) lobbyAction('start');
+    else if (state === 'pause') state = 'play';
+    else if (state === 'help') helpNext();
   }
-  if (k === 'p' || k === 'escape'){
-    if (state === 'lobby'){ if (k === 'escape') lobbyAction('back'); }
-    else if (online.role){ if (k === 'escape' && state === 'over') leaveOnline(''); }
-    else if (state === 'play') state = 'pause'; else if (state === 'pause') state = 'play';
-  }
-  if (k === 'm') muted = !muted;
-  if ((state === 'menu' || state === 'over') && !online.role){
-    if ('123'.includes(k) && k.length === 1) setLevel(['easy','medium','hard'][+k-1]);
-    if (k === 'n') setMode(mode === 1 ? 2 : 1);
-  }
+  if (k === 'p' || k === 'escape') escapeKey(k);
+  if (state === 'menu' && k.length === 1 && '123'.includes(k)) setLevel(['easy','medium','hard'][+k-1]);
 });
+
 addEventListener('keyup', e => keyPlayer(e, 0));
 
 // Touch / mouse. 2 players on one screen: left half = P1, right half = P2. Online: whole screen = your ship.
@@ -311,22 +301,13 @@ function myInput(x){ return online.role === 'guest' ? guestInput : players[(onli
 function target(e){ const p = ptr.get(e.pointerId); if (p){ p.tx = wx(e); p.ty = wy(e); } }
 cv.addEventListener('pointerdown', e => {
   const x = wx(e), y = wy(e);
-  if (state === 'lobby'){ const hit = lobbyRects().find(b => inRect(b,x,y)); if (hit) lobbyAction(hit.k); return; }
-  if (state === 'menu' || state === 'over'){
-    const hit = btnRects().find(b => inRect(b,x,y));
-    if (hit){
-      if (hit.t === 'lvl') setLevel(hit.k); else if (hit.t === 'mode') setMode(hit.k);
-      else if (hit.t === 'online') enterOnline(); else leaveOnline('');
-      return;
-    }
-    if (online.role === 'guest' || (online.role === 'host' && !online.peer)) return;
-    start();
-  } else if (state === 'pause'){ state = 'play'; return; }
-  if (state === 'play'){ ptr.set(e.pointerId, myInput(x)); target(e); }
+  const hit = uiButtons().find(b => inRect(b, x, y));
+  if (hit){ uiAction(hit.k); return; }
+  if (state === 'play' && !ask){ ptr.set(e.pointerId, myInput(x)); target(e); }
 });
 cv.addEventListener('pointermove', e => {
   if (ptr.has(e.pointerId)) target(e);
-  else if ((mode === 1 || online.role) && e.pointerType === 'mouse' && state === 'play'){ const p = myInput(0); p.tx = wx(e); p.ty = wy(e); }
+  else if ((mode === 1 || online.role) && e.pointerType === 'mouse' && state === 'play' && !ask){ const p = myInput(0); p.tx = wx(e); p.ty = wy(e); }
 });
 ['pointerup','pointercancel'].forEach(t => cv.addEventListener(t, e => {
   const p = ptr.get(e.pointerId); if (p && e.pointerType !== 'mouse') p.tx = null;
@@ -335,29 +316,126 @@ cv.addEventListener('pointermove', e => {
 addEventListener('blur', () => { if (state === 'play' && !online.role) state = 'pause'; });
 document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'play' && !online.role) state = 'pause'; });
 
-// ---------- menu buttons ----------
+// ---------- screens, buttons and help ----------
+const US = () => Math.max(0.6, Math.min(1, H/600, W/400));
 function inRect(b,x,y){ return x>=b.x && x<=b.x+b.w && y>=b.y && y<=b.y+b.h; }
-function btnRects(){
-  const h = 44, gap = 10, out = [];
-  if (online.role) return [{t:'leave', k:0, x:W/2-70, y:H*0.34+190-h/2, w:140, h}];
-  const y = state === 'menu' ? H*0.31 : H*0.34 + 190;
-  const w = Math.min(112, (W-40)/3 - 8), x0 = W/2 - (3*w + 2*gap)/2;
-  ['easy','medium','hard'].forEach((k,i) => out.push({t:'lvl', k, x:x0+i*(w+gap), y:y-h/2, w, h}));
-  const w2 = Math.min(150, (W-40)/2 - 8), x1 = W/2 - (2*w2 + gap)/2;
-  [1,2].forEach((k,i) => out.push({t:'mode', k, x:x1+i*(w2+gap), y:y+56-h/2, w:w2, h}));
-  if (state === 'menu') out.push({t:'online', k:0, x:x1, y:y+112-h/2, w:2*w2+gap, h});
+function startGame(n){ mode = n; start(); }
+function quitToMenu(){ if (online.role) leaveOnline(''); else { state = 'menu'; reset(); } }
+function openHelp(from){ helpFrom = from; helpPage = 0; state = 'help'; }
+function closeHelp(){ state = helpFrom; }
+function helpNext(){ if (helpPage < HELP.length-1) helpPage++; else closeHelp(); }
+function escapeKey(k){
+  if (state === 'lobby'){ if (k === 'escape') lobbyAction('back'); }
+  else if (state === 'help') closeHelp();
+  else if (state === 'play'){ if (online.role){ if (k === 'escape') ask = !ask; } else state = 'pause'; }
+  else if (state === 'pause') state = 'play';
+  else if (state === 'over'){ if (k === 'escape') quitToMenu(); }
+}
+function uiAction(k){
+  switch (k){
+    case 'solo': startGame(1); break;
+    case 'friend': startGame(2); break;
+    case 'online': enterOnline(); break;
+    case 'help': openHelp(state); break;
+    case 'easy': case 'medium': case 'hard': setLevel(k); break;
+    case 'sound': muted = !muted; break;
+    case 'pausebtn': if (online.role) ask = true; else state = 'pause'; break;
+    case 'resume': state = 'play'; break;
+    case 'keep': ask = false; break;
+    case 'quit': case 'menu': case 'leave': quitToMenu(); break;
+    case 'again': start(); break;
+    case 'prev': helpPage = Math.max(0, helpPage-1); break;
+    case 'next': helpNext(); break;
+    default: lobbyAction(k);
+  }
+}
+function uiButtons(){
+  const u = US(), cx = W/2, out = [];
+  const stack = (items, y, w, h) => items.forEach((it,i) => out.push({k:it[0], label:it[1], style:it[2]||'normal', x:cx-w/2, y:y+i*(h+12*u), w, h}));
+  if (state === 'menu'){
+    const bw = Math.min(W-32, 340), bh = 52*u, gap = 12*u, y0 = Math.max(10, (H-520*u)/2);
+    [['solo','Play Solo','Beat your best score'],['friend','Play with a Friend','Two players on one screen'],
+     ['online','Play Online','Each player on their own device'],['help','How to Play','']].forEach((it,i) =>
+      out.push({k:it[0], label:it[1], sub:it[2], style:i === 0 ? 'primary' : 'normal', x:cx-bw/2, y:y0+170*u+i*(bh+gap), w:bw, h:bh}));
+    const dw = (bw-16)/3;
+    ['easy','medium','hard'].forEach((k,i) => out.push({k, label:LEVELS[k].name, style:'level', on:k === level, col:LEVELS[k].color,
+      x:cx-bw/2+i*(dw+8), y:y0+452*u, w:dw, h:38*u}));
+    out.push({k:'sound', label:'Sound: ' + (muted ? 'Off' : 'On'), style:'small', x:W-108, y:12, w:96, h:34});
+  } else if (state === 'help'){
+    const bh = 44*u, y = H-16*u-bh;
+    if (helpPage > 0) out.push({k:'prev', label:'Previous', style:'normal', x:cx-8-140, y, w:140, h:bh});
+    out.push({k:'next', label:helpPage < HELP.length-1 ? 'Next' : 'Got it', style:'primary', x:helpPage > 0 ? cx+8 : cx-70, y, w:140, h:bh});
+  } else if (state === 'pause') stack([['resume','Resume','primary'],['help','How to Play'],['sound','Sound: ' + (muted ? 'Off' : 'On')],['quit','Quit to Menu']], H*0.38, Math.min(W-32,300), 48*u);
+  else if (state === 'play' && ask) stack([['keep','Keep playing','primary'],['leave','Leave game']], H*0.46, Math.min(W-32,280), 48*u);
+  else if (state === 'play') out.push({k:'pausebtn', label:'Menu', style:'small', x:W-84, y:H-48, w:72, h:34});
+  else if (state === 'over'){
+    const ok = !online.role || (online.role === 'host' && online.peer);
+    stack(ok ? [['again','Play again','primary'], online.role ? ['leave','Leave game'] : ['menu','Main menu']] : [['leave','Leave game']], H*0.34+120, Math.min(W-32,260), 48*u);
+  } else if (state === 'lobby') lobbyRects().forEach(b => out.push({k:b.k, label:b.label, style:b.k === 'start' ? 'go' : 'normal', x:b.x, y:b.y, w:b.w, h:b.h}));
   return out;
 }
-function drawButtons(){
-  for (const b of btnRects()){
-    const lvl = b.t === 'lvl', col = lvl ? LEVELS[b.k].color : b.t === 'online' ? '#7dffa0' : '#7fe3ff';
-    const on = lvl ? b.k === level : b.t === 'mode' ? b.k === mode : false;
-    const label = lvl ? LEVELS[b.k].name : b.t === 'mode' ? (b.k === 1 ? '1 Player' : '2 Players') : b.t === 'online' ? 'Play online' : 'Leave';
-    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 12);
-    ctx.fillStyle = on ? col : 'rgba(255,255,255,.07)'; ctx.fill();
-    ctx.lineWidth = 2; ctx.strokeStyle = col; ctx.stroke();
-    text(label, b.x+b.w/2, b.y+b.h/2+6, 18, on ? '#0e1a2b' : col);
+function drawButtons(list){
+  const u = US();
+  for (const b of list){
+    const st = b.style, col = b.col || (st === 'go' ? '#7dffa0' : '#7fe3ff');
+    const filled = st === 'primary' || st === 'go' || (st === 'level' && b.on);
+    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, Math.min(14, b.h/2));
+    ctx.fillStyle = filled ? col : 'rgba(255,255,255,.07)'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = st === 'small' ? '#4a6288' : col; ctx.stroke();
+    const tc = filled ? '#0e1a2b' : st === 'small' ? '#9db4d6' : col, fs = (st === 'small' ? 14 : st === 'level' ? 15 : 19)*u;
+    if (b.sub){ text(b.label, b.x+b.w/2, b.y+b.h/2-2*u, fs, tc); text(b.sub, b.x+b.w/2, b.y+b.h/2+15*u, 12*u, filled ? '#27405f' : '#9db4d6', 'center', 'normal'); }
+    else text(b.label, b.x+b.w/2, b.y+b.h/2+fs*0.35, fs, tc);
   }
+}
+const HELP = [
+  {title:'The goal', items:[
+    ['Dodge the rocks', 'Rocks fall from the top of the screen. If one hits your rocket, you crash and the game is over.'],
+    ['Collect the stars', 'Yellow stars give bonus points and raise your combo, up to x8. A higher combo makes your score grow faster, but it fades after a few seconds.'],
+    ['Survive as long as you can', 'Your score goes up every second you stay alive. Every 12 seconds a new stage starts: rocks get faster, come in bigger groups, and some start to aim at you.']]},
+  {title:'Controls', items:[
+    ['On a computer', 'Move with the mouse, the arrow keys or W A S D. Press P or Esc to pause, and M to turn the sound on or off.'],
+    ['On a phone or tablet', 'Touch the screen and drag. Your rocket follows your finger. Tap Menu at the bottom right to pause or quit.'],
+    ['Two players on one screen', 'Player 1 (red rocket) uses W A S D, or the left half of a touch screen. Player 2 (blue rocket) uses the arrow keys, or the right half.']]},
+  {title:'Game modes', items:[
+    ['Play Solo', 'Play alone and try to beat your best score. Each difficulty keeps its own best score.'],
+    ['Play with a Friend', 'Share one screen. The game ends when both rockets have crashed, and the player with the higher score wins.'],
+    ['Play Online', 'Each player uses their own device. One player taps Create room and sends the 4-letter code. The friend taps Join with a code and types it in. Then the host taps Start game.']]},
+  {title:'Difficulty and tips', items:[
+    ['Difficulty', 'Easy is relaxed, Medium is balanced, and Hard is fast and crowded. Choose it on the home screen before you play.'],
+    ['Tips', 'Stay near the bottom so you have time to react. Grab stars when it is safe. From stage 3, pink rocks fall much faster, so watch for them.'],
+    ['Playing online', 'The host runs the game for both players, so the host should use the faster device and a steady connection.']]}
+];
+function wrap(str, maxW, size){
+  ctx.font = 'normal ' + size + 'px "Trebuchet MS",Verdana,sans-serif';
+  const lines = []; let cur = '';
+  for (const w of str.split(' ')){
+    const t = cur ? cur + ' ' + w : w;
+    if (ctx.measureText(t).width > maxW && cur){ lines.push(cur); cur = w; } else cur = t;
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+function drawMenu(){
+  const u = US(), cx = W/2, y0 = Math.max(10, (H-520*u)/2);
+  drawRocket(cx, y0+46*u, 0, PCOL[0], 1.2*u);
+  text('Comet Dash', cx, y0+118*u, Math.min(56*u, W*0.13), '#7fe3ff');
+  text('Dodge the rocks. Collect the stars.', cx, y0+146*u, 16*u, '#d6e4ff', 'center', 'normal');
+  text('Difficulty' + (best ? '   (best score: ' + best + ')' : ''), cx, y0+442*u, 14*u, '#9db4d6', 'center', 'normal');
+  text(LEVELS[level].desc, cx, y0+510*u, 14*u, LEVELS[level].color, 'center', 'normal');
+  if (online.err) text(online.err, cx, H-14, 15, '#ff7a59');
+}
+function drawHelp(){
+  const u = US(), cw = Math.min(W-40, 560), x = W/2 - cw/2, pg = HELP[helpPage];
+  ctx.fillStyle = 'rgba(8,12,24,.88)'; ctx.fillRect(0,0,W,H);
+  text('How to Play', W/2, 46*u, 34*u, '#7fe3ff');
+  text(pg.title, W/2, 78*u, 20*u, '#ffe66d');
+  let y = 114*u;
+  for (const [h,t] of pg.items){
+    text(h, x, y, 17*u, '#7fe3ff', 'left'); y += 22*u;
+    for (const ln of wrap(t, cw, 15*u)){ text(ln, x, y, 15*u, '#d6e4ff', 'left', 'normal'); y += 21*u; }
+    y += 14*u;
+  }
+  text((helpPage+1) + ' of ' + HELP.length, W/2, H-76*u, 14*u, '#9db4d6', 'center', 'normal');
 }
 
 // ---------- gameplay ----------
@@ -448,8 +526,8 @@ function drawStar(x,y,R,rot=0){
   for (let i=0;i<10;i++){ const a = rot + i*Math.PI/5 - Math.PI/2, r = i%2 ? R*0.45 : R; ctx[i?'lineTo':'moveTo'](x+Math.cos(a)*r, y+Math.sin(a)*r); }
   ctx.closePath();
 }
-function drawRocket(x, y, rot, accent){
-  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+function drawRocket(x, y, rot, accent, sc=1){
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot); ctx.scale(sc, sc);
   const f = 12 + Math.random()*12;
   ctx.fillStyle = '#ff9f43'; ctx.beginPath(); ctx.moveTo(-6,20); ctx.quadraticCurveTo(0,20+f*1.8,6,20); ctx.fill();
   ctx.fillStyle = '#fff3b0'; ctx.beginPath(); ctx.moveTo(-3,20); ctx.quadraticCurveTo(0,20+f,3,20); ctx.fill();
@@ -510,30 +588,19 @@ function draw(){
     });
     text(L.name + ' - Stage ' + stage, W/2, 28, 16, L.color, 'center', 'normal');
     if (bannerT > 0){ ctx.globalAlpha = Math.min(1, bannerT); text('Stage ' + stage + ': it gets tougher!', W/2, H*0.2, Math.min(34, W*0.07), '#ff5d73'); ctx.globalAlpha = 1; }
-    text(muted ? 'Sound off (M)' : (online.role ? 'Sound (M)' : 'Pause (P)  Sound (M)'), W/2, H-16, 13, '#6f87ab', 'center', 'normal');
+    text(muted ? 'Sound off (M)' : (online.role ? 'Esc: menu' : 'P: pause   M: sound'), 14, H-16, 13, '#6f87ab', 'left', 'normal');
   }
-  if (state === 'menu'){
-    text('Comet Dash', W/2, H*0.14, Math.min(72, W*0.12), '#7fe3ff');
-    text('Dodge the rocks. Grab stars for combos.', W/2, H*0.14+38, Math.min(22, W*0.045), '#d6e4ff', 'center', 'normal');
-    drawButtons();
-    const y0 = H*0.31 + 156;
-    text(L.desc, W/2, y0+18, 16, L.color, 'center', 'normal');
-    text('Tap, press Space or Enter to start', W/2, y0+54, 22, '#ffe66d');
-    if (mode === 1) text('Move: mouse / touch / arrow keys / WASD', W/2, y0+84, 15, '#9db4d6', 'center', 'normal');
-    else {
-      text('P1: W A S D or touch the left side', W/2, y0+82, 15, PCOL[0], 'center', 'normal');
-      text('P2: arrow keys or touch the right side', W/2, y0+104, 15, PCOL[1], 'center', 'normal');
-    }
-    if (mode === 1 && best) text(L.name + ' best: ' + best, W/2, y0+110, 16, '#fff', 'center', 'normal');
-    if (online.err) text(online.err, W/2, H-24, 16, '#ff7a59');
-  }
+  const u = US();
+  if (state === 'menu') drawMenu();
   if (state === 'lobby') drawLobby();
-  if (state === 'pause'){
-    ctx.fillStyle = 'rgba(8,12,24,.6)'; ctx.fillRect(0,0,W,H);
-    text('Paused', W/2, H/2, 54); text('Tap or press P to resume', W/2, H/2+40, 20, '#d6e4ff', 'center', 'normal');
+  if (state === 'pause' || (state === 'play' && ask)){
+    ctx.fillStyle = 'rgba(8,12,24,.72)'; ctx.fillRect(0,0,W,H);
+    if (state === 'pause') text('Paused', W/2, H*0.26, 48*u, '#fff');
+    else { text('Leave this game?', W/2, H*0.3, 40*u, '#fff'); text('The game will end for both players.', W/2, H*0.3+34*u, 17*u, '#d6e4ff', 'center', 'normal'); }
   }
+  if (state === 'help') drawHelp();
   if (state === 'over'){
-    ctx.fillStyle = 'rgba(8,12,24,.65)'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle = 'rgba(8,12,24,.7)'; ctx.fillRect(0,0,W,H);
     if (mode === 1){
       const sc = Math.floor(players[0].score);
       text('Crashed!', W/2, H*0.34-10, Math.min(64, W*0.11), '#ff7a59');
@@ -545,9 +612,10 @@ function draw(){
       text('P1 ' + Math.floor(players[0].score), W/2 - 80, H*0.34+44, 28, PCOL[0]);
       text('P2 ' + Math.floor(players[1].score), W/2 + 80, H*0.34+44, 28, PCOL[1]);
     }
-    text(online.role === 'guest' ? 'Waiting for the host to play again...' : online.role === 'host' && !online.peer ? (online.err || 'Your friend left the room.') : 'Tap or press Space to play again', W/2, H*0.34+135, 22, '#7fe3ff');
-    drawButtons();
+    if (online.role === 'guest') text('Waiting for the host to play again...', W/2, H*0.34+100, 18, '#d6e4ff', 'center', 'normal');
+    else if (online.role === 'host' && !online.peer) text(online.err || 'Your friend left the room.', W/2, H*0.34+100, 18, '#d6e4ff', 'center', 'normal');
   }
+  drawButtons(uiButtons());
 }
 
 let last = performance.now();
