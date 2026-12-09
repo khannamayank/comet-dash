@@ -11,6 +11,7 @@ const server = http.createServer((req, res) => {
   });
 });
 
+server.on('connection', sock => sock.setNoDelay(true)); // send small messages immediately
 const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
 const rooms = new Map(); // code -> { host, guest }
 const ALPHA = 'ABCDEFGHJKMNPQRSTUVWXYZ';

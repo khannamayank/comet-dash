@@ -18,7 +18,7 @@ const online = {role:null, ws:null, code:'', stage:'choose', peer:false, err:''}
 let W, H, DPR, SC = 1, OX = 0, OY = 0;
 // Online games use a fixed 960x600 world (scaled to fit) so both laptops see the same field.
 function resize(){
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  DPR = Math.min(window.devicePixelRatio || 1, online.role ? 1.5 : 2);
   const sw = innerWidth, sh = innerHeight;
   cv.width = sw*DPR; cv.height = sh*DPR;
   if (online.role){ W = 960; H = 600; SC = Math.min(sw/W, sh/H); OX = (sw-W*SC)/2; OY = (sh-H*SC)/2; }
@@ -82,7 +82,7 @@ reset();
 // ---------- online ----------
 const guestInput = {k:{l:0,r:0,u:0,d:0}, tx:null, ty:null};
 const remote = {k:{l:0,r:0,u:0,d:0}, tx:null, ty:null};
-let evq = [], netT = 0, savedMode = mode;
+let evq = [], netT = 0, savedMode = mode, uid = 0;
 const shapeCache = new Map();
 function shapeFor(seed){
   let sh = shapeCache.get(seed);
@@ -155,13 +155,27 @@ const R1 = Math.round;
 function snapshot(){
   return {t:'s', st:state, stg:stage, bn:+bannerT.toFixed(2), lv:level, tm:+time.toFixed(2),
     p:players.map(p => [R1(p.x),R1(p.y),R1(p.vx),R1(p.vy),p.alive?1:0,Math.floor(p.score),p.combo]),
-    r:rocks.map(r => [R1(r.x),R1(r.y),R1(r.r),R1(r.vx),R1(r.vy),+r.rot.toFixed(2),+r.vr.toFixed(2),r.fast?1:0,r.seed]),
-    q:stars.map(s => [R1(s.x),R1(s.y),R1(s.vy),+s.t.toFixed(2)]), ev:evq.splice(0)};
+    r:rocks.map(r => [R1(r.x),R1(r.y),R1(r.r),R1(r.vx),R1(r.vy),+r.rot.toFixed(2),+r.vr.toFixed(2),r.fast?1:0,r.seed,r.id]),
+    q:stars.map(s => [R1(s.x),R1(s.y),R1(s.vy),+s.t.toFixed(2),s.id]), ev:evq.splice(0)};
 }
 function applySnap(m){
-  players = m.p.map((a,i) => ({i, x:a[0], y:a[1], vx:a[2], vy:a[3], alive:!!a[4], score:a[5], combo:a[6], r:16}));
-  rocks = m.r.map(a => ({x:a[0], y:a[1], r:a[2], vx:a[3], vy:a[4], rot:a[5], vr:a[6], fast:!!a[7], shape:shapeFor(a[8])}));
-  stars = m.q.map(a => ({x:a[0], y:a[1], vy:a[2], t:a[3]}));
+  const fresh = state !== 'play' && state !== 'over';
+  m.p.forEach((a,i) => {
+    let p = players[i];
+    if (!p || !p.net || (!p.alive && a[4]) || fresh) p = players[i] = {i, r:16, net:true, x:a[0], y:a[1], vx:a[2], vy:a[3]};
+    p.sx = a[0]; p.sy = a[1]; p.svx = a[2]; p.svy = a[3]; p.alive = !!a[4]; p.score = a[5]; p.combo = a[6];
+  });
+  // keep the same rock/star objects between snapshots (matched by id) so they glide instead of jumping
+  const om = new Map(rocks.map(r => [r.id, r]));
+  rocks = m.r.map(a => {
+    let r = om.get(a[9]); if (!r) r = {id:a[9], x:a[0], y:a[1], rot:a[5]};
+    r.sx = a[0]; r.sy = a[1]; r.r = a[2]; r.vx = a[3]; r.vy = a[4]; r.vr = a[6]; r.fast = !!a[7]; r.shape = shapeFor(a[8]); return r;
+  });
+  const sm = new Map(stars.map(s => [s.id, s]));
+  stars = m.q.map(a => {
+    let s = sm.get(a[4]); if (!s) s = {id:a[4], x:a[0], y:a[1], t:a[3]};
+    s.sx = a[0]; s.sy = a[1]; s.vy = a[2]; return s;
+  });
   stage = m.stg; bannerT = m.bn; level = m.lv; time = m.tm;
   state = m.st === 'over' ? 'over' : 'play';
   for (const e of m.ev){
@@ -173,11 +187,30 @@ function applySnap(m){
 function guestStep(dt){
   if (state !== 'play') return;
   time += dt; bannerT = Math.max(0, bannerT - dt);
-  for (const r of rocks){ r.x += r.vx*dt; r.y += r.vy*dt; r.rot += r.vr*dt; }
-  for (const s of stars){ s.y += s.vy*dt; s.t += dt; }
+  const k = Math.min(1, dt*12), cl = v => Math.max(-1, Math.min(1, v));
+  for (const r of rocks){
+    r.sx += r.vx*dt; r.sy += r.vy*dt; r.x += r.vx*dt; r.y += r.vy*dt;
+    r.x += (r.sx - r.x)*k; r.y += (r.sy - r.y)*k; r.rot += r.vr*dt;
+  }
+  for (const s of stars){ s.sy += s.vy*dt; s.y += s.vy*dt; s.y += (s.sy - s.y)*k; s.x += (s.sx - s.x)*k; s.t += dt; }
   for (const p of players){
     if (!p.alive) continue;
-    p.x = Math.max(p.r, Math.min(W-p.r, p.x + p.vx*dt)); p.y = Math.max(p.r, Math.min(H-p.r, p.y + p.vy*dt));
+    p.sx += p.svx*dt; p.sy += p.svy*dt;
+    if (p.i === 1){
+      // my own rocket moves instantly from my input, then is nudged toward the host's version
+      const inp = guestInput, acc = 2200;
+      if (inp.tx !== null){ p.vx += cl((inp.tx - p.x)/60)*acc*dt; p.vy += cl((inp.ty - 60 - p.y)/60)*acc*dt; }
+      else { p.vx += (inp.k.r - inp.k.l)*acc*dt; p.vy += (inp.k.d - inp.k.u)*acc*dt; }
+      const dmp = Math.pow(0.86, dt*60); p.vx *= dmp; p.vy *= dmp;
+      p.x += p.vx*dt; p.y += p.vy*dt;
+      const err = Math.hypot(p.sx - p.x, p.sy - p.y), c = err > 150 ? 1 : Math.min(1, dt*(err > 40 ? 6 : 2));
+      p.x += (p.sx - p.x)*c; p.y += (p.sy - p.y)*c;
+    } else {
+      p.vx = p.svx; p.vy = p.svy; p.x += p.vx*dt; p.y += p.vy*dt;
+      const c = Math.hypot(p.sx - p.x, p.sy - p.y) > 150 ? 1 : k;
+      p.x += (p.sx - p.x)*c; p.y += (p.sy - p.y)*c;
+    }
+    p.x = Math.max(p.r, Math.min(W-p.r, p.x)); p.y = Math.max(p.r, Math.min(H-p.r, p.y));
     if (Math.random() < 0.8) parts.push({x:p.x+(Math.random()-.5)*8, y:p.y+26, vx:(Math.random()-.5)*30, vy:120+Math.random()*80, life:0.4, color:'#ffb347', s:2+Math.random()*2});
   }
 }
@@ -340,13 +373,14 @@ function spawnRock(speedF, L){
   if (Math.random() < Math.min(0.6, (stage-1)*0.1*L.hard))
     vx = Math.max(-260, Math.min(260, (tp.x - x) / Math.max(0.3, (tp.y + r)/vy)));
   const seed = (Math.random()*4294967296) >>> 0;
-  rocks.push({x, y:-r, r, vy, vx, fast, seed, rot:Math.random()*6, vr:(Math.random()-.5)*3, shape:shapeFor(seed)});
+  rocks.push({id:++uid, x, y:-r, r, vy, vx, fast, seed, rot:Math.random()*6, vr:(Math.random()-.5)*3, shape:shapeFor(seed)});
 }
 
 function update(dt){
   for (const s of bgStars){ s.y += dt*0.02*s.s*(state==='play' ? 1+time*0.01 : 1); if (s.y > 1) s.y = 0; }
   for (const p of parts){ p.x += p.vx*dt; p.y += p.vy*dt; p.vx *= 0.98; p.vy *= 0.98; p.life -= dt; }
   parts = parts.filter(p => p.life > 0);
+  if (parts.length > 400) parts.splice(0, parts.length - 400);
   shake = Math.max(0, shake - dt);
   if (online.role === 'guest'){ guestStep(dt); return; }
   if (state !== 'play') return;
@@ -369,7 +403,7 @@ function update(dt){
     } else {
       p.vx += (p.k.r - p.k.l) * acc*dt; p.vy += (p.k.d - p.k.u) * acc*dt;
     }
-    p.vx *= 0.86; p.vy *= 0.86; p.x += p.vx*dt; p.y += p.vy*dt;
+    const dmp = Math.pow(0.86, dt*60); p.vx *= dmp; p.vy *= dmp; p.x += p.vx*dt; p.y += p.vy*dt;
     p.x = Math.max(p.r, Math.min(W-p.r, p.x)); p.y = Math.max(p.r, Math.min(H-p.r, p.y));
     p.comboT -= dt; if (p.comboT <= 0) p.combo = 1;
     if (Math.random() < 0.8) parts.push({x:p.x+(Math.random()-.5)*8, y:p.y+26, vx:(Math.random()-.5)*30, vy:120+Math.random()*80, life:0.4, color:'#ffb347', s:2+Math.random()*2});
@@ -383,7 +417,7 @@ function update(dt){
     for (let i=0;i<n;i++) spawnRock(speedF, L);
   }
   starT -= dt;
-  if (starT <= 0){ starT = (1.4 + Math.random()*1.4) / mode; stars.push({x:30+Math.random()*(W-60), y:-20, vy:150*speedF, t:0}); }
+  if (starT <= 0){ starT = (1.4 + Math.random()*1.4) / mode; stars.push({id:++uid, x:30+Math.random()*(W-60), y:-20, vy:150*speedF, t:0}); }
 
   for (const r of rocks){
     r.x += r.vx*dt; r.y += r.vy*dt; r.rot += r.vr*dt;
@@ -452,7 +486,7 @@ function draw(){
     ctx.fillStyle = 'rgba(0,0,0,.18)'; ctx.beginPath(); ctx.arc(r.r*0.25, -r.r*0.15, r.r*0.2, 0, 7); ctx.fill();
     ctx.restore();
   }
-  for (const s of stars){ ctx.fillStyle = '#ffe66d'; ctx.shadowColor = '#ffe66d'; ctx.shadowBlur = 14; drawStar(s.x, s.y, 14, s.t*2); ctx.fill(); ctx.shadowBlur = 0; }
+  for (const s of stars){ ctx.fillStyle = 'rgba(255,230,109,.18)'; ctx.beginPath(); ctx.arc(s.x, s.y, 22, 0, 7); ctx.fill(); ctx.fillStyle = '#ffe66d'; drawStar(s.x, s.y, 14, s.t*2); ctx.fill(); }
   for (const p of parts){ ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.s, p.s); }
   ctx.globalAlpha = 1;
   for (const p of players){
