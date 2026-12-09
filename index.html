@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Comet Dash</title>
+<style>
+  html,body{margin:0;height:100%;background:#0e1a2b;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+  canvas{display:block;width:100%;height:100%}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const online = {role:null, ws:null, code:'', stage:'choose', peer:false, err:''};
+let W, H, DPR, SC = 1, OX = 0, OY = 0;
+// Online games use a fixed 960x600 world (scaled to fit) so both laptops see the same field.
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const sw = innerWidth, sh = innerHeight;
+  cv.width = sw*DPR; cv.height = sh*DPR;
+  if (online.role){ W = 960; H = 600; SC = Math.min(sw/W, sh/H); OX = (sw-W*SC)/2; OY = (sh-H*SC)/2; }
+  else { W = sw; H = sh; SC = 1; OX = 0; OY = 0; }
+  ctx.setTransform(DPR*SC,0,0,DPR*SC,OX*DPR,OY*DPR);
+}
+addEventListener('resize', resize); resize();
+
+// ---------- settings & storage ----------
+// Online play: '' = use the same host that served this page (server.js serves index.html too).
+// If you upload the game to another site (CrazyGames, itch.io...) set your server, e.g. 'wss://comet-dash.onrender.com'
+const SERVER_URL = '';
+const LEVELS = {
+  easy:  {name:'Easy',   color:'#7dffa0', speed:0.8,  ramp:0.02,  spawn:0.95, min:0.35, spawnRamp:0.008, hard:0.5, desc:'Relaxed pace, rocks fall slowly'},
+  medium:{name:'Medium', color:'#ffe66d', speed:1,    ramp:0.035, spawn:0.7,  min:0.2,  spawnRamp:0.011, hard:1,   desc:'Balanced, gets tougher as you go'},
+  hard:  {name:'Hard',   color:'#ff5d73', speed:1.25, ramp:0.055, spawn:0.5,  min:0.11, spawnRamp:0.012, hard:1.7, desc:'Fast, crowded, rocks aim at you'}
+};
+let level = 'medium', mode = 1, best = 0;
+const store = {
+  get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch(e){} }
+};
+if (LEVELS[store.get('cometdash_level')]) level = store.get('cometdash_level');
+if (store.get('cometdash_mode') === '2') mode = 2;
+function loadBest(){ best = +store.get('cometdash_best_'+level) || 0; }
+function setLevel(k){ level = k; loadBest(); store.set('cometdash_level', k); beep(440,0.08,'triangle',0.1); }
+function setMode(n){ mode = n; store.set('cometdash_mode', n); beep(520,0.08,'triangle',0.1); }
+loadBest();
+
+// ---------- audio ----------
+let actx = null, muted = false;
+function beep(freq, dur, type='sine', vol=0.12, slide=0){
+  if (muted) return;
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.value = freq;
+    if (slide) o.frequency.linearRampToValueAtTime(freq+slide, actx.currentTime+dur);
+    g.gain.value = vol; g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime+dur);
+    o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime+dur);
+  } catch(e){}
+}
+
+// ---------- state ----------
+const PCOL = ['#ff5d73', '#5b9bff'], PNAME = ['Player 1', 'Player 2'];
+let state = 'menu'; // menu | lobby | play | pause | over
+let players, rocks, stars, parts, time, spawnT, starT, shake, stage, bannerT;
+const bgStars = Array.from({length:90}, () => ({x:Math.random(), y:Math.random(), s:Math.random()*1.8+0.4}));
+
+function mkPlayer(i){
+  return {i, x: mode===1 ? W/2 : W*(i ? 0.7 : 0.3), y: H*0.78, r:16, vx:0, vy:0, alive:true,
+          score:0, combo:1, comboT:0, tx:null, ty:null, k:{l:0,r:0,u:0,d:0}};
+}
+function reset(){
+  players = Array.from({length:mode}, (_,i) => mkPlayer(i));
+  rocks = []; stars = []; parts = []; time = 0; spawnT = 0; starT = 1; shake = 0; stage = 1; bannerT = 0;
+}
+reset();
+
+// ---------- online ----------
+const guestInput = {k:{l:0,r:0,u:0,d:0}, tx:null, ty:null};
+const remote = {k:{l:0,r:0,u:0,d:0}, tx:null, ty:null};
+let evq = [], netT = 0, savedMode = mode;
+const shapeCache = new Map();
+function shapeFor(seed){
+  let sh = shapeCache.get(seed);
+  if (!sh){
+    let a = seed >>> 0; sh = [];
+    for (let i=0;i<9;i++){ a = (a*1664525 + 1013904223) >>> 0; sh.push(0.75 + (a/4294967296)*0.35); }
+    if (shapeCache.size > 500) shapeCache.clear();
+    shapeCache.set(seed, sh);
+  }
+  return sh;
+}
+const codeBox = document.createElement('input');
+codeBox.maxLength = 4; codeBox.placeholder = 'CODE'; codeBox.autocomplete = 'off'; codeBox.autocapitalize = 'characters';
+Object.assign(codeBox.style, {position:'fixed', display:'none', left:'50%', transform:'translateX(-50%)', width:'150px',
+  font:'bold 32px "Trebuchet MS",Verdana,sans-serif', textAlign:'center', textTransform:'uppercase', letterSpacing:'6px',
+  padding:'8px', borderRadius:'12px', border:'2px solid #7fe3ff', background:'#0e1a2b', color:'#fff', outline:'none'});
+document.body.appendChild(codeBox);
+codeBox.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Enter') joinRoom(); });
+function showCodeBox(on){
+  codeBox.style.display = on ? 'block' : 'none';
+  if (on){ codeBox.style.top = (H*0.36) + 'px'; codeBox.value = ''; setTimeout(() => codeBox.focus(), 50); } else codeBox.blur();
+}
+function send(o){ try { if (online.ws && online.ws.readyState === 1) online.ws.send(JSON.stringify(o)); } catch(e){} }
+function closeNet(){
+  if (online.ws){ online.ws.onclose = online.ws.onerror = online.ws.onmessage = null; try { online.ws.close(); } catch(e){} }
+  online.ws = null; online.role = null; online.peer = false; mode = savedMode; showCodeBox(false); resize();
+}
+function leaveOnline(msg){ closeNet(); online.err = msg || ''; online.stage = 'choose'; state = 'menu'; reset(); }
+function serverURL(){
+  if (SERVER_URL) return SERVER_URL;
+  if (location.protocol === 'file:') return 'ws://localhost:8080';
+  return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+}
+function connect(onopen){
+  closeNet();
+  try {
+    const ws = new WebSocket(serverURL()); online.ws = ws;
+    ws.onopen = onopen;
+    ws.onmessage = ev => { try { onMsg(JSON.parse(ev.data)); } catch(e){} };
+    ws.onerror = () => {};
+    ws.onclose = () => {
+      if (online.role) leaveOnline('Connection lost.');
+      else { online.err = 'Cannot reach the game server.'; online.stage = 'choose'; online.ws = null; }
+    };
+  } catch(e){ online.err = 'Cannot reach the game server.'; online.stage = 'choose'; }
+}
+function enterOnline(){ savedMode = mode; online.err = ''; online.stage = 'choose'; state = 'lobby'; }
+function createRoom(){ online.err = ''; online.stage = 'creating'; connect(() => send({t:'create'})); }
+function joinRoom(){
+  const c = codeBox.value.trim().toUpperCase();
+  if (c.length !== 4){ online.err = 'Enter the 4-letter code.'; return; }
+  online.err = ''; online.stage = 'connecting'; connect(() => send({t:'join', code:c}));
+}
+function onMsg(m){
+  if (m.t === 'created'){ online.role = 'host'; online.code = m.code; online.stage = 'waiting'; mode = 2; resize(); }
+  else if (m.t === 'joined'){ online.role = 'guest'; online.code = m.code; online.stage = 'guestwait'; mode = 2; resize(); }
+  else if (m.t === 'peer'){ online.peer = true; online.err = ''; beep(660,0.12,'triangle',0.12,200); }
+  else if (m.t === 'peerleft'){
+    if (online.role === 'guest') leaveOnline('The host left the room.');
+    else {
+      online.peer = false; remote.k = {l:0,r:0,u:0,d:0}; remote.tx = null; online.err = 'Your friend left.';
+      if (state === 'play' && players[1] && players[1].alive) kill(players[1]);
+    }
+  }
+  else if (m.t === 'error'){ closeNet(); online.err = m.m; online.stage = 'choose'; }
+  else if (m.t === 'i' && online.role === 'host'){ remote.k = m.k; remote.tx = m.tx; remote.ty = m.ty; }
+  else if (m.t === 's' && online.role === 'guest') applySnap(m);
+}
+const R1 = Math.round;
+function snapshot(){
+  return {t:'s', st:state, stg:stage, bn:+bannerT.toFixed(2), lv:level, tm:+time.toFixed(2),
+    p:players.map(p => [R1(p.x),R1(p.y),R1(p.vx),R1(p.vy),p.alive?1:0,Math.floor(p.score),p.combo]),
+    r:rocks.map(r => [R1(r.x),R1(r.y),R1(r.r),R1(r.vx),R1(r.vy),+r.rot.toFixed(2),+r.vr.toFixed(2),r.fast?1:0,r.seed]),
+    q:stars.map(s => [R1(s.x),R1(s.y),R1(s.vy),+s.t.toFixed(2)]), ev:evq.splice(0)};
+}
+function applySnap(m){
+  players = m.p.map((a,i) => ({i, x:a[0], y:a[1], vx:a[2], vy:a[3], alive:!!a[4], score:a[5], combo:a[6], r:16}));
+  rocks = m.r.map(a => ({x:a[0], y:a[1], r:a[2], vx:a[3], vy:a[4], rot:a[5], vr:a[6], fast:!!a[7], shape:shapeFor(a[8])}));
+  stars = m.q.map(a => ({x:a[0], y:a[1], vy:a[2], t:a[3]}));
+  stage = m.stg; bannerT = m.bn; level = m.lv; time = m.tm;
+  state = m.st === 'over' ? 'over' : 'play';
+  for (const e of m.ev){
+    if (e[0] === 'k'){ burst(e[1], e[2], '#ffb347', 40, 380); beep(160,0.5,'sawtooth',0.18,-120); shake = 0.4; }
+    else if (e[0] === 's'){ burst(e[1], e[2], '#ffe66d', 12, 200); beep(700+e[3]*80, 0.12, 'triangle', 0.12, 250); }
+    else if (e[0] === 'g') beep(300,0.3,'square',0.1,400);
+  }
+}
+function guestStep(dt){
+  if (state !== 'play') return;
+  time += dt; bannerT = Math.max(0, bannerT - dt);
+  for (const r of rocks){ r.x += r.vx*dt; r.y += r.vy*dt; r.rot += r.vr*dt; }
+  for (const s of stars){ s.y += s.vy*dt; s.t += dt; }
+  for (const p of players){
+    if (!p.alive) continue;
+    p.x = Math.max(p.r, Math.min(W-p.r, p.x + p.vx*dt)); p.y = Math.max(p.r, Math.min(H-p.r, p.y + p.vy*dt));
+    if (Math.random() < 0.8) parts.push({x:p.x+(Math.random()-.5)*8, y:p.y+26, vx:(Math.random()-.5)*30, vy:120+Math.random()*80, life:0.4, color:'#ffb347', s:2+Math.random()*2});
+  }
+}
+function lobbyAction(k){
+  if (k === 'create') createRoom();
+  else if (k === 'join'){ online.err = ''; online.stage = 'join'; showCodeBox(true); }
+  else if (k === 'go') joinRoom();
+  else if (k === 'start'){ if (online.role === 'host' && online.peer) start(); }
+  else if (k === 'back'){ if (online.stage === 'choose') leaveOnline(''); else { closeNet(); online.stage = 'choose'; online.err = ''; } }
+}
+function lobbyRects(){
+  const bh = 48, out = [], s = online.stage;
+  const add = (k, label, y, w=230) => out.push({k, label, x:W/2-w/2, y:y-bh/2, w, h:bh});
+  if (s === 'choose'){ add('create','Create room',H*0.4); add('join','Join with a code',H*0.4+62); add('back','Back',H*0.4+124,140); }
+  else if (s === 'join'){ add('go','Join',H*0.36+84); add('back','Back',H*0.36+146,140); }
+  else if (s === 'waiting'){ if (online.peer) add('start','Start game',H*0.5+30); add('back','Leave',H*0.5+(online.peer?92:40),140); }
+  else add('back','Leave',H*0.5+70,140);
+  return out;
+}
+function drawLobby(){
+  const s = online.stage;
+  text('Play online', W/2, H*0.17, Math.min(64, W*0.1), '#7fe3ff');
+  if (s === 'choose') text('Create a room and send the code to a friend, or join theirs.', W/2, H*0.17+40, Math.min(18, W*0.04), '#d6e4ff', 'center', 'normal');
+  if (s === 'join') text('Enter the 4-letter room code', W/2, H*0.36-46, 20, '#d6e4ff', 'center', 'normal');
+  if (s === 'creating' || s === 'connecting') text('Connecting...', W/2, H*0.5, 26);
+  if (s === 'waiting'){
+    text('Difficulty: ' + LEVELS[level].name, W/2, H*0.17+40, 18, LEVELS[level].color, 'center', 'normal');
+    text('Room code', W/2, H*0.3, 20, '#9db4d6', 'center', 'normal');
+    text(online.code, W/2, H*0.3+76, 80, '#ffe66d');
+    text(online.peer ? 'Your friend joined!' : 'Send this code to your friend and wait...', W/2, H*0.5-6, 22, online.peer ? '#7dffa0' : '#d6e4ff', 'center', 'normal');
+  }
+  if (s === 'guestwait'){
+    text('Joined room ' + online.code, W/2, H*0.4, 30);
+    text('Waiting for the host to start the game...', W/2, H*0.4+40, 20, '#d6e4ff', 'center', 'normal');
+  }
+  if (online.err) text(online.err, W/2, H*0.9, 18, '#ff7a59');
+  for (const b of lobbyRects()){
+    const go = b.k === 'start';
+    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 12);
+    ctx.fillStyle = go ? '#7dffa0' : 'rgba(255,255,255,.07)'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = go ? '#7dffa0' : '#7fe3ff'; ctx.stroke();
+    text(b.label, b.x+b.w/2, b.y+b.h/2+6, 18, go ? '#0e1a2b' : '#7fe3ff');
+  }
+}
+
+function burst(x, y, color, n=14, sp=220){
+  for (let i=0;i<n;i++){
+    const a = Math.random()*Math.PI*2, v = Math.random()*sp;
+    parts.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,life:0.6+Math.random()*0.4,color,s:2+Math.random()*3});
+  }
+}
+function start(){ reset(); state = 'play'; beep(520,0.15,'triangle',0.12,300); }
+function kill(p){
+  p.alive = false; shake = 0.4;
+  if (online.role === 'host') evq.push(['k', Math.round(p.x), Math.round(p.y)]);
+  burst(p.x, p.y, '#ffb347', 40, 380); beep(160,0.5,'sawtooth',0.18,-120);
+  if (players.every(q => !q.alive)){
+    state = 'over';
+    if (mode === 1 && Math.floor(p.score) > best){ best = Math.floor(p.score); store.set('cometdash_best_'+level, best); }
+  }
+}
+
+// ---------- input ----------
+// Keyboard: 1 player = WASD or arrows. 2 players = P1 WASD (left), P2 arrows (right).
+const KM = {arrowleft:[1,'l'],arrowright:[1,'r'],arrowup:[1,'u'],arrowdown:[1,'d'],a:[0,'l'],d:[0,'r'],w:[0,'u'],s:[0,'d']};
+function keyPlayer(e, val){
+  const m = KM[e.key.toLowerCase()]; if (!m) return false;
+  const p = online.role === 'guest' ? guestInput : players[(online.role || mode === 1) ? 0 : m[0]];
+  if (p){ p.k[m[1]] = val; if (val) p.tx = null; }
+  return true;
+}
+addEventListener('keydown', e => {
+  if (keyPlayer(e, 1)) e.preventDefault();
+  const k = e.key.toLowerCase();
+  const canStart = !online.role || (online.role === 'host' && online.peer);
+  if (k === ' ' || k === 'enter'){
+    e.preventDefault();
+    if ((state === 'menu' || state === 'over') && canStart) start();
+    else if (state === 'lobby' && online.stage === 'waiting' && online.peer) lobbyAction('start');
+  }
+  if (k === 'p' || k === 'escape'){
+    if (state === 'lobby'){ if (k === 'escape') lobbyAction('back'); }
+    else if (online.role){ if (k === 'escape' && state === 'over') leaveOnline(''); }
+    else if (state === 'play') state = 'pause'; else if (state === 'pause') state = 'play';
+  }
+  if (k === 'm') muted = !muted;
+  if ((state === 'menu' || state === 'over') && !online.role){
+    if ('123'.includes(k) && k.length === 1) setLevel(['easy','medium','hard'][+k-1]);
+    if (k === 'n') setMode(mode === 1 ? 2 : 1);
+  }
+});
+addEventListener('keyup', e => keyPlayer(e, 0));
+
+// Touch / mouse. 2 players on one screen: left half = P1, right half = P2. Online: whole screen = your ship.
+const ptr = new Map();
+const wx = e => (e.clientX - OX)/SC, wy = e => (e.clientY - OY)/SC;
+function myInput(x){ return online.role === 'guest' ? guestInput : players[(online.role || mode === 1) ? 0 : (x < W/2 ? 0 : 1)]; }
+function target(e){ const p = ptr.get(e.pointerId); if (p){ p.tx = wx(e); p.ty = wy(e); } }
+cv.addEventListener('pointerdown', e => {
+  const x = wx(e), y = wy(e);
+  if (state === 'lobby'){ const hit = lobbyRects().find(b => inRect(b,x,y)); if (hit) lobbyAction(hit.k); return; }
+  if (state === 'menu' || state === 'over'){
+    const hit = btnRects().find(b => inRect(b,x,y));
+    if (hit){
+      if (hit.t === 'lvl') setLevel(hit.k); else if (hit.t === 'mode') setMode(hit.k);
+      else if (hit.t === 'online') enterOnline(); else leaveOnline('');
+      return;
+    }
+    if (online.role === 'guest' || (online.role === 'host' && !online.peer)) return;
+    start();
+  } else if (state === 'pause'){ state = 'play'; return; }
+  if (state === 'play'){ ptr.set(e.pointerId, myInput(x)); target(e); }
+});
+cv.addEventListener('pointermove', e => {
+  if (ptr.has(e.pointerId)) target(e);
+  else if ((mode === 1 || online.role) && e.pointerType === 'mouse' && state === 'play'){ const p = myInput(0); p.tx = wx(e); p.ty = wy(e); }
+});
+['pointerup','pointercancel'].forEach(t => cv.addEventListener(t, e => {
+  const p = ptr.get(e.pointerId); if (p && e.pointerType !== 'mouse') p.tx = null;
+  ptr.delete(e.pointerId);
+}));
+addEventListener('blur', () => { if (state === 'play' && !online.role) state = 'pause'; });
+document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'play' && !online.role) state = 'pause'; });
+
+// ---------- menu buttons ----------
+function inRect(b,x,y){ return x>=b.x && x<=b.x+b.w && y>=b.y && y<=b.y+b.h; }
+function btnRects(){
+  const h = 44, gap = 10, out = [];
+  if (online.role) return [{t:'leave', k:0, x:W/2-70, y:H*0.34+190-h/2, w:140, h}];
+  const y = state === 'menu' ? H*0.31 : H*0.34 + 190;
+  const w = Math.min(112, (W-40)/3 - 8), x0 = W/2 - (3*w + 2*gap)/2;
+  ['easy','medium','hard'].forEach((k,i) => out.push({t:'lvl', k, x:x0+i*(w+gap), y:y-h/2, w, h}));
+  const w2 = Math.min(150, (W-40)/2 - 8), x1 = W/2 - (2*w2 + gap)/2;
+  [1,2].forEach((k,i) => out.push({t:'mode', k, x:x1+i*(w2+gap), y:y+56-h/2, w:w2, h}));
+  if (state === 'menu') out.push({t:'online', k:0, x:x1, y:y+112-h/2, w:2*w2+gap, h});
+  return out;
+}
+function drawButtons(){
+  for (const b of btnRects()){
+    const lvl = b.t === 'lvl', col = lvl ? LEVELS[b.k].color : b.t === 'online' ? '#7dffa0' : '#7fe3ff';
+    const on = lvl ? b.k === level : b.t === 'mode' ? b.k === mode : false;
+    const label = lvl ? LEVELS[b.k].name : b.t === 'mode' ? (b.k === 1 ? '1 Player' : '2 Players') : b.t === 'online' ? 'Play online' : 'Leave';
+    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 12);
+    ctx.fillStyle = on ? col : 'rgba(255,255,255,.07)'; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = col; ctx.stroke();
+    text(label, b.x+b.w/2, b.y+b.h/2+6, 18, on ? '#0e1a2b' : col);
+  }
+}
+
+// ---------- gameplay ----------
+function spawnRock(speedF, L){
+  const alive = players.filter(p => p.alive); if (!alive.length) return;
+  const tp = alive[Math.floor(Math.random()*alive.length)];
+  const big = Math.random() < 0.15;
+  const r = (big ? 34 : 14) + Math.random()*(big ? 14 : 24);
+  const x = r + Math.random()*(W-2*r);
+  const fast = stage >= 3 && Math.random() < Math.min(0.35, (stage-2)*0.06*L.hard);
+  const vy = (140 + Math.random()*120) * speedF * (fast ? 1.5 : 1);
+  let vx = (Math.random()-.5)*70;
+  if (Math.random() < Math.min(0.6, (stage-1)*0.1*L.hard))
+    vx = Math.max(-260, Math.min(260, (tp.x - x) / Math.max(0.3, (tp.y + r)/vy)));
+  const seed = (Math.random()*4294967296) >>> 0;
+  rocks.push({x, y:-r, r, vy, vx, fast, seed, rot:Math.random()*6, vr:(Math.random()-.5)*3, shape:shapeFor(seed)});
+}
+
+function update(dt){
+  for (const s of bgStars){ s.y += dt*0.02*s.s*(state==='play' ? 1+time*0.01 : 1); if (s.y > 1) s.y = 0; }
+  for (const p of parts){ p.x += p.vx*dt; p.y += p.vy*dt; p.vx *= 0.98; p.vy *= 0.98; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+  shake = Math.max(0, shake - dt);
+  if (online.role === 'guest'){ guestStep(dt); return; }
+  if (state !== 'play') return;
+
+  time += dt;
+  const L = LEVELS[level];
+  const ns = 1 + Math.floor(time/12);
+  if (ns > stage){ stage = ns; bannerT = 2; beep(300,0.3,'square',0.1,400); if (online.role === 'host') evq.push(['g']); }
+  bannerT = Math.max(0, bannerT - dt);
+  const speedF = L.speed * (1 + time*L.ramp);
+
+  for (const p of players){
+    if (online.role === 'host' && p.i === 1){ p.k = remote.k; p.tx = remote.tx; p.ty = remote.ty; }
+    if (!p.alive) continue;
+    p.score += dt*10*p.combo;
+    const acc = 2200;
+    if (p.tx !== null){
+      p.vx += Math.max(-1, Math.min(1, (p.tx - p.x)/60)) * acc*dt;
+      p.vy += Math.max(-1, Math.min(1, (p.ty - 60 - p.y)/60)) * acc*dt;
+    } else {
+      p.vx += (p.k.r - p.k.l) * acc*dt; p.vy += (p.k.d - p.k.u) * acc*dt;
+    }
+    p.vx *= 0.86; p.vy *= 0.86; p.x += p.vx*dt; p.y += p.vy*dt;
+    p.x = Math.max(p.r, Math.min(W-p.r, p.x)); p.y = Math.max(p.r, Math.min(H-p.r, p.y));
+    p.comboT -= dt; if (p.comboT <= 0) p.combo = 1;
+    if (Math.random() < 0.8) parts.push({x:p.x+(Math.random()-.5)*8, y:p.y+26, vx:(Math.random()-.5)*30, vy:120+Math.random()*80, life:0.4, color:'#ffb347', s:2+Math.random()*2});
+  }
+
+  spawnT -= dt;
+  if (spawnT <= 0){
+    // two players means a slightly busier field
+    spawnT = Math.max(L.min, L.spawn - time*L.spawnRamp) * (mode === 2 ? 0.75 : 1);
+    const n = Math.random() < Math.min(0.55, (stage-1)*0.07*L.hard) ? 2 : 1;
+    for (let i=0;i<n;i++) spawnRock(speedF, L);
+  }
+  starT -= dt;
+  if (starT <= 0){ starT = (1.4 + Math.random()*1.4) / mode; stars.push({x:30+Math.random()*(W-60), y:-20, vy:150*speedF, t:0}); }
+
+  for (const r of rocks){
+    r.x += r.vx*dt; r.y += r.vy*dt; r.rot += r.vr*dt;
+    for (const p of players) if (p.alive && Math.hypot(r.x-p.x, r.y-p.y) < r.r*0.85 + p.r*0.75) kill(p);
+  }
+  rocks = rocks.filter(r => r.y < H+60);
+
+  for (const s of stars){
+    s.y += s.vy*dt; s.t += dt;
+    for (const p of players){
+      if (!s.dead && p.alive && Math.hypot(s.x-p.x, s.y-p.y) < 30){
+        s.dead = true; p.combo = Math.min(8, p.combo+1); p.comboT = 4; p.score += 50*p.combo;
+        burst(s.x, s.y, '#ffe66d', 12, 200); beep(700+p.combo*80, 0.12, 'triangle', 0.12, 250);
+        if (online.role === 'host') evq.push(['s', Math.round(s.x), Math.round(s.y), p.combo]);
+      }
+    }
+  }
+  stars = stars.filter(s => !s.dead && s.y < H+30);
+}
+
+// ---------- drawing ----------
+function text(t, x, y, size, color='#fff', align='center', weight='bold'){
+  ctx.font = `${weight} ${size}px "Trebuchet MS",Verdana,sans-serif`;
+  ctx.textAlign = align; ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+function drawStar(x,y,R,rot=0){
+  ctx.beginPath();
+  for (let i=0;i<10;i++){ const a = rot + i*Math.PI/5 - Math.PI/2, r = i%2 ? R*0.45 : R; ctx[i?'lineTo':'moveTo'](x+Math.cos(a)*r, y+Math.sin(a)*r); }
+  ctx.closePath();
+}
+function drawRocket(x, y, rot, accent){
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  const f = 12 + Math.random()*12;
+  ctx.fillStyle = '#ff9f43'; ctx.beginPath(); ctx.moveTo(-6,20); ctx.quadraticCurveTo(0,20+f*1.8,6,20); ctx.fill();
+  ctx.fillStyle = '#fff3b0'; ctx.beginPath(); ctx.moveTo(-3,20); ctx.quadraticCurveTo(0,20+f,3,20); ctx.fill();
+  ctx.fillStyle = accent;
+  ctx.beginPath(); ctx.moveTo(-9,0); ctx.lineTo(-19,20); ctx.lineTo(-9,15); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(9,0); ctx.lineTo(19,20); ctx.lineTo(9,15); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#6f87ab'; ctx.fillRect(-5,16,10,6);
+  ctx.fillStyle = '#eaf2ff'; ctx.strokeStyle = '#9db4d6'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(0,-28); ctx.bezierCurveTo(15,-15,12,8,9,17); ctx.lineTo(-9,17); ctx.bezierCurveTo(-12,8,-15,-15,0,-28); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = accent;
+  ctx.beginPath(); ctx.moveTo(0,-28); ctx.bezierCurveTo(7,-22,10,-17,11,-13); ctx.lineTo(-11,-13); ctx.bezierCurveTo(-10,-17,-7,-22,0,-28); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#7fe3ff'; ctx.strokeStyle = '#2b3a5c'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(0,-2,5.5,0,7); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+function winnerText(){
+  const [a, b] = players.map(p => Math.floor(p.score));
+  const w = a > b ? 0 : 1, me = online.role === 'guest' ? 1 : 0;
+  return a === b ? ["It's a draw!", '#ffe66d'] : [online.role ? (w === me ? 'You win!' : 'Your friend wins!') : PNAME[w] + ' wins!', PCOL[w]];
+}
+function draw(){
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random()-.5)*shake*30, (Math.random()-.5)*shake*30);
+  const g = ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#0e1a2b'); g.addColorStop(1,'#2b1b4a');
+  ctx.fillStyle = g; ctx.fillRect(-OX/SC-20, -OY/SC-20, innerWidth/SC+40, innerHeight/SC+40);
+  ctx.fillStyle = '#fff';
+  for (const s of bgStars){ ctx.globalAlpha = 0.3 + s.s*0.3; ctx.fillRect(s.x*W, s.y*H, s.s, s.s); }
+  ctx.globalAlpha = 1;
+  for (const r of rocks){
+    ctx.save(); ctx.translate(r.x, r.y); ctx.rotate(r.rot);
+    ctx.beginPath(); r.shape.forEach((k,i) => { const a = i/r.shape.length*Math.PI*2; ctx[i?'lineTo':'moveTo'](Math.cos(a)*r.r*k, Math.sin(a)*r.r*k); });
+    ctx.closePath(); ctx.fillStyle = r.fast ? '#ff3b6b' : '#ff7a59'; ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = '#ffc09f'; ctx.stroke();
+    ctx.fillStyle = 'rgba(0,0,0,.18)'; ctx.beginPath(); ctx.arc(r.r*0.25, -r.r*0.15, r.r*0.2, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  for (const s of stars){ ctx.fillStyle = '#ffe66d'; ctx.shadowColor = '#ffe66d'; ctx.shadowBlur = 14; drawStar(s.x, s.y, 14, s.t*2); ctx.fill(); ctx.shadowBlur = 0; }
+  for (const p of parts){ ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.s, p.s); }
+  ctx.globalAlpha = 1;
+  for (const p of players){
+    if (!p.alive) continue;
+    drawRocket(p.x, p.y, p.vx*0.0012, mode === 1 ? PCOL[0] : PCOL[p.i]);
+    if (mode === 2 && state !== 'menu') text(online.role ? (p.i === (online.role === 'guest' ? 1 : 0) ? 'YOU' : 'FRIEND') : 'P' + (p.i+1), p.x, p.y-38, 13, PCOL[p.i]);
+  }
+  ctx.restore();
+
+  const L = LEVELS[level];
+  if (state === 'play' || state === 'pause'){
+    if (mode === 1){
+      text(Math.floor(players[0].score), 20, 42, 30, '#fff', 'left');
+      text('Best ' + best, 20, 68, 16, '#9db4d6', 'left', 'normal');
+      if (players[0].combo > 1) text('x' + players[0].combo, W-20, 42, 30, '#ffe66d', 'right');
+    } else players.forEach((p,i) => {
+      const x = i ? W-20 : 20, al = i ? 'right' : 'left';
+      text('P' + (i+1) + '  ' + Math.floor(p.score), x, 42, 26, p.alive ? PCOL[i] : '#6f87ab', al);
+      if (!p.alive) text('Crashed', x, 66, 15, '#6f87ab', al, 'normal');
+      else if (p.combo > 1) text('combo x' + p.combo, x, 66, 15, '#ffe66d', al);
+    });
+    text(L.name + ' - Stage ' + stage, W/2, 28, 16, L.color, 'center', 'normal');
+    if (bannerT > 0){ ctx.globalAlpha = Math.min(1, bannerT); text('Stage ' + stage + ': it gets tougher!', W/2, H*0.2, Math.min(34, W*0.07), '#ff5d73'); ctx.globalAlpha = 1; }
+    text(muted ? 'Sound off (M)' : (online.role ? 'Sound (M)' : 'Pause (P)  Sound (M)'), W/2, H-16, 13, '#6f87ab', 'center', 'normal');
+  }
+  if (state === 'menu'){
+    text('Comet Dash', W/2, H*0.14, Math.min(72, W*0.12), '#7fe3ff');
+    text('Dodge the rocks. Grab stars for combos.', W/2, H*0.14+38, Math.min(22, W*0.045), '#d6e4ff', 'center', 'normal');
+    drawButtons();
+    const y0 = H*0.31 + 156;
+    text(L.desc, W/2, y0+18, 16, L.color, 'center', 'normal');
+    text('Tap, press Space or Enter to start', W/2, y0+54, 22, '#ffe66d');
+    if (mode === 1) text('Move: mouse / touch / arrow keys / WASD', W/2, y0+84, 15, '#9db4d6', 'center', 'normal');
+    else {
+      text('P1: W A S D or touch the left side', W/2, y0+82, 15, PCOL[0], 'center', 'normal');
+      text('P2: arrow keys or touch the right side', W/2, y0+104, 15, PCOL[1], 'center', 'normal');
+    }
+    if (mode === 1 && best) text(L.name + ' best: ' + best, W/2, y0+110, 16, '#fff', 'center', 'normal');
+    if (online.err) text(online.err, W/2, H-24, 16, '#ff7a59');
+  }
+  if (state === 'lobby') drawLobby();
+  if (state === 'pause'){
+    ctx.fillStyle = 'rgba(8,12,24,.6)'; ctx.fillRect(0,0,W,H);
+    text('Paused', W/2, H/2, 54); text('Tap or press P to resume', W/2, H/2+40, 20, '#d6e4ff', 'center', 'normal');
+  }
+  if (state === 'over'){
+    ctx.fillStyle = 'rgba(8,12,24,.65)'; ctx.fillRect(0,0,W,H);
+    if (mode === 1){
+      const sc = Math.floor(players[0].score);
+      text('Crashed!', W/2, H*0.34-10, Math.min(64, W*0.11), '#ff7a59');
+      text('Score ' + sc, W/2, H*0.34+40, 34);
+      text(sc >= best && sc > 0 ? 'New best!' : 'Best ' + best, W/2, H*0.34+76, 20, '#ffe66d');
+    } else {
+      const [msg, col] = winnerText();
+      text(msg, W/2, H*0.34-10, Math.min(60, W*0.1), col);
+      text('P1 ' + Math.floor(players[0].score), W/2 - 80, H*0.34+44, 28, PCOL[0]);
+      text('P2 ' + Math.floor(players[1].score), W/2 + 80, H*0.34+44, 28, PCOL[1]);
+    }
+    text(online.role === 'guest' ? 'Waiting for the host to play again...' : online.role === 'host' && !online.peer ? (online.err || 'Your friend left the room.') : 'Tap or press Space to play again', W/2, H*0.34+135, 22, '#7fe3ff');
+    drawButtons();
+  }
+}
+
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now-last)/1000); last = now; update(dt); draw();
+  netT += dt;
+  if (netT >= 1/30){
+    netT = 0;
+    if (online.role === 'host' && online.peer && (state === 'play' || state === 'over')) send(snapshot());
+    else if (online.role === 'guest' && state === 'play')
+      send({t:'i', k:guestInput.k, tx:guestInput.tx === null ? null : Math.round(guestInput.tx), ty:guestInput.ty === null ? null : Math.round(guestInput.ty)});
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
